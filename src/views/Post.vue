@@ -8,48 +8,6 @@
         <article class="article" ref="articleRef">
           <header class="article-header">
             <h1>{{ post.title }}</h1>
-            <div class="article-actions">
-              <el-button
-                v-if="userStore.isLoggedIn && userStore.isAdmin"
-                type="primary"
-                size="small"
-                @click="editPost"
-                :icon="Edit"
-                title="编辑文章"
-              >
-                编辑
-              </el-button>
-              <el-button
-                size="small"
-                :icon="CopyDocument"
-                @click="copyMarkdown"
-                title="复制 Markdown 原文"
-              >
-                复制
-              </el-button>
-              <el-dropdown trigger="click" @command="handleExport">
-                <el-button size="small" :icon="Download" title="导出文章">
-                  导出
-                </el-button>
-                <template #dropdown>
-                  <el-dropdown-menu>
-                    <el-dropdown-item command="md">Markdown (.md)</el-dropdown-item>
-                    <el-dropdown-item command="html">HTML (.html)</el-dropdown-item>
-                    <el-dropdown-item command="pdf">PDF (.pdf)</el-dropdown-item>
-                  </el-dropdown-menu>
-                </template>
-              </el-dropdown>
-              <el-button
-                :type="isSpeaking ? 'danger' : 'primary'"
-                size="small"
-                @click="toggleSpeak"
-                circle
-                :title="isSpeaking ? '停止朗读' : '朗读文章'"
-              >
-                <span v-if="isSpeaking">■</span>
-                <span v-else>🔊</span>
-              </el-button>
-            </div>
             <div class="article-meta">
               <span>{{ formatDate(post.created_at) }}</span>
               <span class="category" v-if="post.category">{{ post.category.name }}</span>
@@ -62,8 +20,51 @@
           <div class="article-content" v-html="post.html_content" ref="articleContent"></div>
         </article>
 
-        <!-- 右侧栏：目录 + 相关博客 -->
-        <aside class="post-side" v-if="toc.length > 0 || relatedPosts.length > 0">
+        <!-- 右侧栏：操作按钮 + 目录 + 相关博客 -->
+        <aside class="post-side">
+          <div class="post-actions">
+            <el-button
+              v-if="userStore.isLoggedIn && userStore.isAdmin"
+              type="primary"
+              size="small"
+              @click="editPost"
+              :icon="Edit"
+              title="编辑文章"
+            >
+              编辑
+            </el-button>
+            <el-button
+              size="small"
+              :icon="CopyDocument"
+              @click="copyMarkdown"
+              title="复制 Markdown 原文"
+            >
+              复制
+            </el-button>
+            <el-dropdown trigger="click" @command="handleExport">
+              <el-button size="small" :icon="Download" title="导出文章">
+                导出
+              </el-button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="md">Markdown (.md)</el-dropdown-item>
+                  <el-dropdown-item command="html">HTML (.html)</el-dropdown-item>
+                  <el-dropdown-item command="pdf">PDF (.pdf)</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+            <el-button
+              :type="isSpeaking ? 'danger' : 'primary'"
+              size="small"
+              @click="toggleSpeak"
+              circle
+              :title="isSpeaking ? '停止朗读' : '朗读文章'"
+            >
+              <span v-if="isSpeaking">■</span>
+              <span v-else>🔊</span>
+            </el-button>
+          </div>
+
           <nav class="toc-nav" v-if="toc.length > 0">
             <div class="toc-title">目录</div>
             <ul class="toc-list">
@@ -625,13 +626,28 @@ function handleExport(command) {
 
 .article-header {
   margin-bottom: 30px;
-  position: relative;
 }
 
-.article-actions {
-  position: absolute;
-  top: 0;
-  right: 0;
+/* 右侧栏顶部的操作按钮区 */
+.post-actions {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px;
+  background: #fff;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+}
+
+/* Element Plus 默认给相邻按钮加左间距，这里由 gap 统一控制 */
+.post-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.post-actions :deep(.el-dropdown) {
+  display: inline-flex;
 }
 
 .article-header h1 {
@@ -652,8 +668,23 @@ function handleExport(command) {
 
 .article-tags {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   margin-top: 10px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* 标签允许换行，超长标签名在标签内部折行而不撑破布局 */
+.article-tags :deep(.el-tag) {
+  max-width: 100%;
+  height: auto;
+  min-height: 20px;
+  padding: 1px 7px;
+  line-height: 18px;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .article-content {
@@ -930,6 +961,7 @@ function handleExport(command) {
 @media (max-width: 1024px) {
   .post-container {
     flex-direction: column;
+    gap: 0;
   }
 
   .article {
@@ -974,8 +1006,25 @@ function handleExport(command) {
     font-size: 18px;
   }
 
+  /* 移动端：侧栏不再粘性定位，只保留操作按钮并置于正文上方 */
   .post-side {
+    position: static;
+    order: -1;
+    align-self: stretch;
+    width: 100%;
+    max-height: none;
+    overflow: visible;
+    margin-bottom: 16px;
+    padding: 0 15px;
+  }
+
+  .post-side .toc-nav,
+  .post-side .related-posts {
     display: none;
+  }
+
+  .post-actions {
+    padding: 10px;
   }
 
   .comments-section {
