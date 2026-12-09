@@ -19,6 +19,7 @@ import { useRoute } from 'vue-router'
 import axios from '@/utils/axios'
 import { initImageViewer, destroy as destroyViewer } from '@/utils/imageViewer'
 import { initSvgViewer, destroySvgViewer } from '@/utils/svgViewer'
+import { initPptViewer, destroyPptViewer } from '@/utils/pptViewer'
 import { typesetMathJax } from '@/utils/mathjax'
 
 const route = useRoute()
@@ -44,6 +45,7 @@ onMounted(async () => {
       await typesetMathJax()
       initImageViewer('.page-content')
       initSvgViewer('.page-content')
+      initPptViewer('.page-content')
     }, 100)
   } catch (e) {
     console.error('Failed to load page', e)
@@ -55,6 +57,7 @@ onMounted(async () => {
 onUnmounted(() => {
   destroyViewer()
   destroySvgViewer()
+  destroyPptViewer()
 })
 </script>
 

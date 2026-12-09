@@ -152,6 +152,7 @@ import axios from '@/utils/axios'
 import { ElMessage } from 'element-plus'
 import { initImageViewer as initNativeImageViewer, destroy as destroyNativeViewer } from '@/utils/imageViewer'
 import { initSvgViewer as initNativeSvgViewer, destroySvgViewer as destroyNativeSvgViewer } from '@/utils/svgViewer'
+import { initPptViewer as initNativePptViewer, destroyPptViewer as destroyNativePptViewer } from '@/utils/pptViewer'
 import { typesetMathJax } from '@/utils/mathjax'
 import { copyText, exportPostAsMarkdown, exportPostAsHtml, printPost } from '@/utils/postExport'
 
@@ -406,6 +407,7 @@ onUnmounted(() => {
   stopSpeaking()
   destroyNativeViewer()
   destroyNativeSvgViewer()
+  destroyNativePptViewer()
 })
 
 function buildToc() {
@@ -475,6 +477,8 @@ async function loadPost() {
       buildToc()
       // 初始化图片查看器
       initImageViewer()
+      // 初始化 HTML PPT 内嵌播放器
+      initNativePptViewer('.article-content')
     }, 200)
   } catch (e) {
     console.error('Failed to load post', e)

@@ -181,6 +181,11 @@ function postProcessHTML(html) {
   html = html.replace(/<h4>/g, '<h4 class="article-h4">')
   html = html.replace(/<h5>/g, '<h5 class="article-h5">')
   html = html.replace(/<h6>/g, '<h6 class="article-h6">')
+  // HTML PPT 嵌入占位：预览不加载真实内容，只渲染提示卡片
+  html = html.replace(
+    /<div class="html-ppt" data-ppt-id="(\d+)"><\/div>/g,
+    '<div style="margin:16px 0;padding:20px;text-align:center;border:1px dashed #c6d2e3;border-radius:10px;color:#5e6f8d;font-size:13px;background:#f9fbfe">🎞 HTML PPT 嵌入（ID: $1），发布后在文章页可翻页/全屏播放</div>'
+  )
   return html
 }
 
