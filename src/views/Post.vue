@@ -54,14 +54,15 @@
               </template>
             </el-dropdown>
             <el-button
-              :type="isSpeaking ? 'danger' : 'primary'"
+              :type="ttsState !== 'idle' ? 'danger' : 'primary'"
               size="small"
               @click="toggleSpeak"
               circle
-              :title="isSpeaking ? '停止朗读' : '朗读文章'"
+              :loading="ttsState === 'loading'"
+              :title="ttsState === 'playing' ? '停止朗读' : ttsState === 'loading' ? '正在合成语音…' : '朗读文章'"
             >
-              <span v-if="isSpeaking">■</span>
-              <span v-else>🔊</span>
+              <span v-if="ttsState === 'playing'">■</span>
+              <span v-else-if="ttsState === 'idle'">🔊</span>
             </el-button>
           </div>
 
@@ -169,16 +170,13 @@ const toc = ref([])
 const relatedPosts = ref([])
 const activeId = ref('')
 const tocLeft = ref(0)
-const isSpeaking = ref(false)
-let speechSynthesis = null
-let utterance = null
-
-// TTS 朗读功能
-function initSpeech() {
-  if (typeof window !== 'undefined' && window.speechSynthesis) {
-    speechSynthesis = window.speechSynthesis
-  }
-}
+// 朗读状态机：idle -> loading -> playing；ttsSession 持有本次朗读的
+// 中止控制器与待播音频队列，停止/切页时统一清理。
+const ttsState = ref('idle')
+const TTS_CHUNK_CHARS = 1800
+const TTS_MAX_CHARS = 100000
+let ttsAudio = null
+let ttsSession = null
 
 // 图片查看器功能 - 使用原生实现
 function initImageViewer() {
@@ -227,46 +225,161 @@ function stripMarkdown(text) {
   return result
 }
 
+// 把纯文本按句子边界切成不超过 maxChars 的小块，逐块请求后端合成，
+// 既能首句秒开，又避免单次请求过大触发反代超时。
+function splitSpeakText(text, maxChars) {
+  const chunks = []
+  let current = ''
+  const flush = () => {
+    const trimmed = current.trim()
+    if (trimmed) chunks.push(trimmed)
+    current = ''
+  }
+  for (const paragraph of text.split(/\n+/)) {
+    if (!paragraph.trim()) continue
+    for (const sentence of paragraph.split(/(?<=[。！？；.!?;])/)) {
+      if (!sentence.trim()) continue
+      if (sentence.length > maxChars) {
+        flush()
+        for (let i = 0; i < sentence.length; i += maxChars) {
+          chunks.push(sentence.slice(i, i + maxChars))
+        }
+        continue
+      }
+      if ((current + sentence).length > maxChars) {
+        flush()
+      }
+      current += sentence
+    }
+    flush()
+  }
+  flush()
+  return chunks
+}
+
+function fetchChunkAudio(text, signal) {
+  return axios.post('/api/tts', { input: text }, {
+    responseType: 'blob',
+    timeout: 60000,
+    signal
+  }).then(response => response.data)
+}
+
 function toggleSpeak() {
-  if (!speechSynthesis) {
-    ElMessage.warning('您的浏览器不支持语音合成')
+  if (ttsState.value !== 'idle') {
+    stopSpeaking()
     return
   }
+  startSpeaking()
+}
 
-  if (isSpeaking.value) {
-    speechSynthesis.cancel()
-    isSpeaking.value = false
-    return
-  }
-
-  const textToSpeak = stripMarkdown(post.value?.content || '')
-  if (!textToSpeak) {
+async function startSpeaking() {
+  let text = stripMarkdown(post.value?.content || '')
+  if (!text) {
     ElMessage.warning('没有可朗读的内容')
     return
   }
-
-  utterance = new SpeechSynthesisUtterance(textToSpeak)
-  // 尝试设置中文语音
-  const voices = speechSynthesis.getVoices()
-  const chineseVoice = voices.find(v => v.lang.includes('zh'))
-  if (chineseVoice) {
-    utterance.voice = chineseVoice
-  }
-  utterance.lang = 'zh-CN'
-  utterance.rate = 1.0
-  utterance.pitch = 1.0
-
-  utterance.onstart = () => {
-    isSpeaking.value = true
-  }
-  utterance.onend = () => {
-    isSpeaking.value = false
-  }
-  utterance.onerror = () => {
-    isSpeaking.value = false
+  if (text.length > TTS_MAX_CHARS) {
+    text = text.slice(0, TTS_MAX_CHARS)
+    ElMessage.warning('文章过长，只朗读开头部分内容')
   }
 
-  speechSynthesis.speak(utterance)
+  const chunks = splitSpeakText(text, TTS_CHUNK_CHARS)
+  const session = {
+    stopped: false,
+    controller: new AbortController(),
+    // 已合成待播放的音频 Blob 队列。
+    pending: [],
+    // 播放速度追上合成速度时为 true，新块到达要立即开播。
+    waiting: false
+  }
+  ttsSession = session
+  ttsState.value = 'loading'
+
+  ttsAudio = new Audio()
+  ttsAudio.addEventListener('ended', () => {
+    if (session.stopped) return
+    playNextChunk(session)
+  })
+  ttsAudio.addEventListener('error', () => {
+    if (!session.stopped) {
+      ElMessage.error('语音播放失败')
+      stopSpeaking()
+    }
+  })
+
+  const feed = (blob) => {
+    const url = URL.createObjectURL(blob)
+    session.pending.push(url)
+    if (session.waiting) {
+      session.waiting = false
+      playNextChunk(session)
+    }
+  }
+
+  try {
+    // 首块单独等待，合成完成即刻开播。
+    const first = await fetchChunkAudio(chunks[0], session.controller.signal)
+    if (session.stopped) return
+    ttsState.value = 'playing'
+    feed(first)
+
+    // 剩余块后台逐个预取；全部就绪且播完则结束。
+    for (let i = 1; i < chunks.length; i++) {
+      const blob = await fetchChunkAudio(chunks[i], session.controller.signal)
+      if (session.stopped) return
+      feed(blob)
+    }
+    session.waiting = false
+    if (session.pending.length === 0) {
+      stopSpeaking()
+    } else {
+      session.waiting = true
+    }
+  } catch (err) {
+    if (session.stopped || session.controller.signal.aborted) return
+    console.error('TTS synthesis failed:', err)
+    ElMessage.error('语音合成失败，请稍后再试')
+    stopSpeaking()
+  }
+}
+
+function playNextChunk(session) {
+  if (session.stopped) return
+  const url = session.pending.shift()
+  if (!url) {
+    session.waiting = true
+    return
+  }
+  if (ttsAudio.src) {
+    URL.revokeObjectURL(ttsAudio.src)
+  }
+  ttsAudio.src = url
+  ttsAudio.play().catch((err) => {
+    if (!session.stopped) {
+      console.error('TTS playback failed:', err)
+      stopSpeaking()
+    }
+  })
+}
+
+function stopSpeaking() {
+  const session = ttsSession
+  if (!session) return
+  session.stopped = true
+  session.controller.abort()
+  if (ttsAudio) {
+    ttsAudio.pause()
+    if (ttsAudio.src) {
+      URL.revokeObjectURL(ttsAudio.src)
+      ttsAudio.removeAttribute('src')
+    }
+  }
+  for (const url of session.pending) {
+    URL.revokeObjectURL(url)
+  }
+  ttsSession = null
+  ttsState.value = 'idle'
 }
 
 function updateTocPosition() {
@@ -278,7 +391,6 @@ function updateTocPosition() {
 }
 
 onMounted(async () => {
-  initSpeech()
   await loadPost()
   await loadComments()
   window.addEventListener('scroll', updateActiveToc)
@@ -291,9 +403,7 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener('scroll', updateActiveToc)
   window.removeEventListener('resize', updateTocPosition)
-  if (speechSynthesis) {
-    speechSynthesis.cancel()
-  }
+  stopSpeaking()
   destroyNativeViewer()
   destroyNativeSvgViewer()
 })
