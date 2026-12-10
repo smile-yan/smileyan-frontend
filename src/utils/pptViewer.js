@@ -161,12 +161,15 @@ function injectStyles() {
       gap: 16px;
       padding: 14px 24px;
       color: #e6ecf5;
+      background: rgba(255, 255, 255, 0.04);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.1);
       flex-shrink: 0;
     }
 
     .html-ppt-overlay-title {
-      font-size: 16px;
+      font-size: 17px;
       font-weight: 600;
+      color: #ffffff;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
