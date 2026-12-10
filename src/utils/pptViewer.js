@@ -161,13 +161,13 @@ function injectStyles() {
       gap: 16px;
       padding: 14px 24px;
       color: #e6ecf5;
-      background: rgba(255, 255, 255, 0.04);
-      border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+      background: #0d1522;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.14);
       flex-shrink: 0;
     }
 
     .html-ppt-overlay-title {
-      font-size: 17px;
+      font-size: 18px;
       font-weight: 600;
       color: #ffffff;
       overflow: hidden;
@@ -177,7 +177,7 @@ function injectStyles() {
 
     .html-ppt-overlay-count {
       font-size: 14px;
-      color: #9fb0c8;
+      color: #c3cfdf;
       font-variant-numeric: tabular-nums;
       flex-shrink: 0;
     }
