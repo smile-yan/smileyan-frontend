@@ -410,6 +410,46 @@ onUnmounted(() => {
   destroyNativePptViewer()
 })
 
+// Prism 在 index.html 中同步加载，正常情况下立即可用；
+// 若网络/插件异常导致尚未挂载，短暂重试，避免代码块永远停留在未高亮状态。
+function waitForPrism(timeoutMs = 3000) {
+  if (window.Prism) return Promise.resolve(window.Prism)
+  return new Promise((resolve) => {
+    const start = Date.now()
+    const timer = setInterval(() => {
+      if (window.Prism) {
+        clearInterval(timer)
+        resolve(window.Prism)
+      } else if (Date.now() - start >= timeoutMs) {
+        clearInterval(timer)
+        resolve(null)
+      }
+    }, 100)
+  })
+}
+
+async function highlightCodeBlocks() {
+  const prism = await waitForPrism()
+  if (!prism) return
+  // 先尝试对每个代码块单独处理，单个代码块失败不影响其余代码块
+  const codeBlocks = document.querySelectorAll('.article-content pre code')
+  codeBlocks.forEach((block) => {
+    try {
+      prism.highlightElement(block)
+    } catch (e) {
+      console.warn('Prism highlight failed for code block:', e)
+    }
+  })
+  // 如果没有找到，再尝试 highlightAll
+  if (codeBlocks.length === 0) {
+    try {
+      prism.highlightAll()
+    } catch (e) {
+      console.warn('Prism highlightAll failed:', e)
+    }
+  }
+}
+
 function buildToc() {
   if (!articleRef.value) return
   const headings = articleRef.value.querySelectorAll('h1, h2, h3')
@@ -460,17 +500,8 @@ async function loadPost() {
     // 渲染代码高亮 - 需要等待 v-html 内容渲染完成
     await nextTick()
     setTimeout(async () => {
-      // 先尝试对每个代码块单独处理
-      const codeBlocks = document.querySelectorAll('.article-content pre code')
-      codeBlocks.forEach((block) => {
-        if (window.Prism) {
-          window.Prism.highlightElement(block)
-        }
-      })
-      // 如果没有找到，再尝试 highlightAll
-      if (codeBlocks.length === 0 && window.Prism) {
-        window.Prism.highlightAll()
-      }
+      // 渲染代码高亮（不阻塞后续目录和图片查看器初始化）
+      highlightCodeBlocks()
       // 渲染数学公式：MathJax 脚本 async 加载，可能尚未就绪，等待后再排版
       await typesetMathJax()
       // 构建目录
@@ -910,7 +941,10 @@ function handleExport(command) {
   line-height: 1.8;
 }
 
-/* PrismJS 代码块样式 - Tomorrow Night */
+/* PrismJS 代码块样式 - Tomorrow Night
+   后端输出 <pre class="language-* line-numbers">（无语言时为 <pre class="line-numbers">），
+   直接覆盖 .article-content pre，保证 Prism 尚未执行或加载失败时也有深色容器与横向滚动 */
+:deep(.article-content pre),
 :deep(.code-block) {
   background: #1d1f21;
   border-radius: 5px;
@@ -919,6 +953,12 @@ function handleExport(command) {
   margin: 15px 0;
 }
 
+/* 保留行号插件的左侧行号栏宽度（3.8em），避免行号与代码重叠 */
+:deep(.article-content pre.line-numbers) {
+  padding-left: 3.8em;
+}
+
+:deep(.article-content pre code),
 :deep(.code-block code) {
   background: none;
   padding: 0;

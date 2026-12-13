@@ -522,11 +522,12 @@ watch([renderedContent, previewMode], async () => {
   renderTimer = setTimeout(async () => {
     await nextTick()
     syncLock = true
-    if (previewRef.value) {
-      await typesetMathJax([previewRef.value])
-    }
+    // 先高亮代码块，避免 MathJax 未就绪时预览里的代码块长时间无样式
     if (window.Prism && previewRef.value) {
       window.Prism.highlightAllUnder(previewRef.value)
+    }
+    if (previewRef.value) {
+      await typesetMathJax([previewRef.value])
     }
     if (previewRef.value) {
       initSvgViewer('.markdown-body')
