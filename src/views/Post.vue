@@ -213,8 +213,11 @@ function stripMarkdown(text) {
   result = result.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
   // 去除图片 ![alt](url)
   result = result.replace(/!\[[^\]]*\]\([^)]+\)/g, '')
-  // 去除分割线 ---
+  // 去除分割线 --- 及 Markdown 表格分隔行（如 | --- | :---: | --- |）
   result = result.replace(/^---+$/gm, '')
+  result = result.replace(/^[ \t]*\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/gm, '')
+  // 去除代码块围栏 ```
+  result = result.replace(/^```[\w-]*$/gm, '')
   // 去除列表标记 - 或 * 或数字.
   result = result.replace(/^[\s]*[-*]\s+/gm, '')
   result = result.replace(/^[\s]*\d+\.\s+/gm, '')
@@ -226,44 +229,63 @@ function stripMarkdown(text) {
   return result
 }
 
+// 纯标点/符号（如表格残片、分割线）没有可发音内容，微软 Edge TTS 会返回空音频。
+function isSpeakable(text) {
+  return /[\p{L}\p{N}]/u.test(text)
+}
+
 // 把纯文本按句子边界切成不超过 maxChars 的小块，逐块请求后端合成，
-// 既能首句秒开，又避免单次请求过大触发反代超时。
+// 既能首句秒开，又避免单次请求过大触发反代超时。相邻短段落（如列表项、
+// 内联 SVG 文字）合并进同一块，避免几千字的文章产生上百次请求。
 function splitSpeakText(text, maxChars) {
   const chunks = []
   let current = ''
   const flush = () => {
     const trimmed = current.trim()
-    if (trimmed) chunks.push(trimmed)
+    if (trimmed && isSpeakable(trimmed)) chunks.push(trimmed)
     current = ''
   }
   for (const paragraph of text.split(/\n+/)) {
-    if (!paragraph.trim()) continue
-    for (const sentence of paragraph.split(/(?<=[。！？；.!?;])/)) {
-      if (!sentence.trim()) continue
-      if (sentence.length > maxChars) {
-        flush()
-        for (let i = 0; i < sentence.length; i += maxChars) {
-          chunks.push(sentence.slice(i, i + maxChars))
-        }
-        continue
-      }
-      if ((current + sentence).length > maxChars) {
-        flush()
-      }
-      current += sentence
+    const para = paragraph.trim()
+    if (!para) continue
+    if ((current + '\n' + para).trim().length > maxChars && current) {
+      flush()
     }
-    flush()
+    if (para.length > maxChars) {
+      flush()
+      for (let i = 0; i < para.length; i += maxChars) {
+        const piece = para.slice(i, i + maxChars).trim()
+        if (piece && isSpeakable(piece)) chunks.push(piece)
+      }
+      continue
+    }
+    current = current ? `${current}\n${para}` : para
   }
   flush()
   return chunks
 }
 
-function fetchChunkAudio(text, signal) {
-  return axios.post('/api/tts', { input: text }, {
-    responseType: 'blob',
-    timeout: 60000,
-    signal
-  }).then(response => response.data)
+async function fetchChunkAudio(text, signal) {
+  try {
+    const response = await axios.post('/api/tts', { input: text }, {
+      responseType: 'blob',
+      timeout: 60000,
+      signal
+    })
+    if (!response.data || response.data.size === 0) {
+      throw new Error('Empty audio response')
+    }
+    return response.data
+  } catch (err) {
+    // responseType 为 blob 时，后端的 JSON 错误体也在 Blob 里，解析出来便于定位。
+    if (err.response?.data instanceof Blob && err.response.data.type.includes('application/json')) {
+      try {
+        const body = JSON.parse(await err.response.data.text())
+        if (body.error) err.message = body.error
+      } catch { /* 保留原始错误 */ }
+    }
+    throw err
+  }
 }
 
 function toggleSpeak() {
@@ -286,6 +308,10 @@ async function startSpeaking() {
   }
 
   const chunks = splitSpeakText(text, TTS_CHUNK_CHARS)
+  if (chunks.length === 0) {
+    ElMessage.warning('没有可朗读的内容')
+    return
+  }
   const session = {
     stopped: false,
     controller: new AbortController(),
@@ -319,17 +345,22 @@ async function startSpeaking() {
   }
 
   try {
-    // 首块单独等待，合成完成即刻开播。
+    // 首块单独等待，合成完成即刻开播；首块失败则整次朗读失败。
     const first = await fetchChunkAudio(chunks[0], session.controller.signal)
     if (session.stopped) return
     ttsState.value = 'playing'
     feed(first)
 
-    // 剩余块后台逐个预取；全部就绪且播完则结束。
+    // 剩余块后台逐个预取；单块失败跳过继续播，不中断整篇文章。
     for (let i = 1; i < chunks.length; i++) {
-      const blob = await fetchChunkAudio(chunks[i], session.controller.signal)
-      if (session.stopped) return
-      feed(blob)
+      try {
+        const blob = await fetchChunkAudio(chunks[i], session.controller.signal)
+        if (session.stopped) return
+        feed(blob)
+      } catch (err) {
+        if (session.stopped || session.controller.signal.aborted) return
+        console.warn(`TTS chunk ${i + 1}/${chunks.length} failed, skipped:`, err)
+      }
     }
     session.waiting = false
     if (session.pending.length === 0) {
