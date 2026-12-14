@@ -172,10 +172,9 @@ const relatedPosts = ref([])
 const activeId = ref('')
 const tocLeft = ref(0)
 // 朗读状态机：idle -> loading -> playing；ttsSession 持有本次朗读的
-// 中止控制器与待播音频队列，停止/切页时统一清理。
+// WebSocket / MSE 资源（或降级模式的中止控制器与待播队列），停止/切页时统一清理。
 const ttsState = ref('idle')
-// 首块切到 1~2 句（约 120 字）保证几秒内开播；后续块控制在 240 字左右，
-// 利用首块播放时间逐块预取，避免大段请求在弱网或上游限流时卡几十秒。
+// 降级模式（不支持 MSE 的浏览器）按 240 字切块请求；流式模式由后端统一切块。
 const TTS_FIRST_CHUNK_CHARS = 120
 const TTS_CHUNK_CHARS = 240
 const TTS_MAX_CHARS = 100000
@@ -324,7 +323,22 @@ function toggleSpeak() {
   startSpeaking()
 }
 
-async function startSpeaking() {
+function getTtsWsUrl() {
+  const base = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '')
+  const path = base.endsWith('/api') ? `${base}/tts/ws` : `${base}/api/tts/ws`
+  if (/^https?:\/\//i.test(path)) {
+    return path.replace(/^http/i, 'ws')
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${proto}//${window.location.host}${path}`
+}
+
+function canUseMseTts() {
+  return typeof window.MediaSource !== 'undefined' &&
+    window.MediaSource.isTypeSupported('audio/mpeg')
+}
+
+function startSpeaking() {
   let text = stripMarkdown(post.value?.content || '')
   if (!text) {
     ElMessage.warning('没有可朗读的内容')
@@ -334,7 +348,188 @@ async function startSpeaking() {
     text = text.slice(0, TTS_MAX_CHARS)
     ElMessage.warning('文章过长，只朗读开头部分内容')
   }
+  if (canUseMseTts()) {
+    startStreamingSpeak(text)
+  } else {
+    startChunkedSpeaking(text)
+  }
+}
 
+// 流式朗读：单条 WebSocket 发送全文，后端边合成边推送 MP3 帧，
+// 前端通过 MSE 边收边播，避免按段发起几十个 HTTP 请求触发 429。
+function startStreamingSpeak(text) {
+  const session = {
+    stopped: false,
+    ws: null,
+    mediaSource: null,
+    sourceBuffer: null,
+    objectUrl: null,
+    queue: [],
+    streamDone: false,
+    startedPlayback: false,
+    failed: false
+  }
+  ttsSession = session
+  ttsState.value = 'loading'
+
+  let ws
+  try {
+    ws = new WebSocket(getTtsWsUrl())
+  } catch (err) {
+    console.error('Failed to open TTS WebSocket:', err)
+    ttsSession = null
+    ttsState.value = 'idle'
+    ElMessage.error('无法连接语音服务，请稍后再试')
+    return
+  }
+  session.ws = ws
+  ws.binaryType = 'arraybuffer'
+
+  ttsAudio = new Audio()
+  ttsAudio.addEventListener('ended', () => {
+    if (!session.stopped) stopSpeaking()
+  })
+  ttsAudio.addEventListener('error', () => {
+    if (!session.stopped) {
+      ElMessage.error('语音播放失败')
+      stopSpeaking()
+    }
+  })
+  ttsAudio.addEventListener('timeupdate', () => trimMseBuffer(session))
+
+  const fail = (message) => {
+    if (session.stopped || session.failed) return
+    session.failed = true
+    ElMessage.error(message)
+    stopSpeaking()
+  }
+
+  ws.onopen = () => {
+    if (session.stopped) {
+      ws.close()
+      return
+    }
+    ws.send(JSON.stringify({ type: 'start', input: text }))
+  }
+
+  ws.onmessage = (event) => {
+    if (session.stopped) return
+    if (typeof event.data === 'string') {
+      let msg
+      try {
+        msg = JSON.parse(event.data)
+      } catch {
+        return
+      }
+      if (msg.type === 'started') {
+        setupMsePipeline(session)
+      } else if (msg.type === 'done') {
+        session.streamDone = true
+        maybeEndStream(session)
+      } else if (msg.type === 'error') {
+        fail(msg.status === 429 ? '朗读请求过于频繁，请稍后再试' : (msg.message || '语音合成失败，请稍后再试'))
+      }
+    } else if (event.data instanceof ArrayBuffer) {
+      session.queue.push(new Uint8Array(event.data))
+      flushMseQueue(session)
+    }
+  }
+
+  ws.onerror = () => {
+    console.warn('TTS WebSocket encountered an error')
+  }
+
+  ws.onclose = () => {
+    if (session.stopped || session.streamDone || session.failed) return
+    fail(session.startedPlayback ? '语音连接已中断' : '语音合成失败，请稍后再试')
+  }
+}
+
+function setupMsePipeline(session) {
+  const mediaSource = new MediaSource()
+  session.mediaSource = mediaSource
+  session.objectUrl = URL.createObjectURL(mediaSource)
+  mediaSource.addEventListener('sourceopen', () => {
+    if (session.stopped || mediaSource.readyState !== 'open') return
+    try {
+      const sourceBuffer = mediaSource.addSourceBuffer('audio/mpeg')
+      session.sourceBuffer = sourceBuffer
+      sourceBuffer.addEventListener('updateend', () => {
+        flushMseQueue(session)
+        maybeEndStream(session)
+      })
+      sourceBuffer.addEventListener('error', () => {
+        if (!session.stopped) {
+          ElMessage.error('语音播放失败')
+          stopSpeaking()
+        }
+      })
+      flushMseQueue(session)
+    } catch (err) {
+      console.error('Failed to initialize MSE SourceBuffer:', err)
+      if (!session.stopped) {
+        ElMessage.error('当前浏览器不支持流式语音播放')
+        stopSpeaking()
+      }
+    }
+  }, { once: true })
+  ttsAudio.src = session.objectUrl
+}
+
+function flushMseQueue(session) {
+  const { sourceBuffer, queue } = session
+  if (!sourceBuffer || sourceBuffer.updating || session.stopped) return
+  if (queue.length === 0) {
+    maybeEndStream(session)
+    return
+  }
+  try {
+    sourceBuffer.appendBuffer(queue.shift())
+  } catch (err) {
+    console.error('MSE appendBuffer failed:', err)
+    if (!session.stopped) {
+      ElMessage.error('语音播放失败')
+      stopSpeaking()
+    }
+    return
+  }
+  if (!session.startedPlayback) {
+    session.startedPlayback = true
+    ttsState.value = 'playing'
+    ttsAudio.play().catch((err) => {
+      console.error('TTS playback failed:', err)
+      if (!session.stopped) stopSpeaking()
+    })
+  }
+}
+
+function maybeEndStream(session) {
+  if (session.stopped || !session.streamDone || session.queue.length > 0) return
+  const { mediaSource, sourceBuffer } = session
+  if (!mediaSource || mediaSource.readyState !== 'open') return
+  if (sourceBuffer?.updating) return
+  try {
+    mediaSource.endOfStream()
+  } catch (err) {
+    console.warn('MSE endOfStream failed:', err)
+  }
+}
+
+// 播放进度远超缓冲末尾时丢弃已播旧数据，避免长文章在移动端占用过多内存。
+function trimMseBuffer(session) {
+  const sb = session.sourceBuffer
+  if (!sb || sb.updating || sb.buffered.length === 0 || session.stopped) return
+  const current = ttsAudio.currentTime
+  const end = sb.buffered.end(sb.buffered.length - 1)
+  if (end - current > 90 && sb.buffered.start(0) < current - 30) {
+    try {
+      sb.remove(0, current - 15)
+    } catch { /* 忽略清理失败，不影响播放 */ }
+  }
+}
+
+// 降级方案：不支持 MSE 的浏览器按块请求 HTTP /api/tts。
+async function startChunkedSpeaking(text) {
   const chunks = splitSpeakText(text, TTS_CHUNK_CHARS, TTS_FIRST_CHUNK_CHARS)
   if (chunks.length === 0) {
     ElMessage.warning('没有可朗读的内容')
@@ -399,7 +594,7 @@ async function startSpeaking() {
   } catch (err) {
     if (session.stopped || session.controller.signal.aborted) return
     console.error('TTS synthesis failed:', err)
-    ElMessage.error('语音合成失败，请稍后再试')
+    ElMessage.error(err.response?.status === 429 ? '朗读请求过于频繁，请稍后再试' : '语音合成失败，请稍后再试')
     stopSpeaking()
   }
 }
@@ -427,15 +622,35 @@ function stopSpeaking() {
   const session = ttsSession
   if (!session) return
   session.stopped = true
-  session.controller.abort()
+  if (session.controller) {
+    session.controller.abort()
+  }
+  if (session.ws) {
+    session.ws.onmessage = null
+    session.ws.onclose = null
+    session.ws.onerror = null
+    if (session.ws.readyState === WebSocket.OPEN) {
+      session.ws.send(JSON.stringify({ type: 'stop' }))
+    }
+    session.ws.close()
+  }
+  if (session.mediaSource?.readyState === 'open') {
+    try {
+      session.mediaSource.endOfStream()
+    } catch { /* 已关闭 */ }
+  }
+  if (session.objectUrl) {
+    URL.revokeObjectURL(session.objectUrl)
+  }
   if (ttsAudio) {
     ttsAudio.pause()
     if (ttsAudio.src) {
-      URL.revokeObjectURL(ttsAudio.src)
+      if (!session.objectUrl) URL.revokeObjectURL(ttsAudio.src)
       ttsAudio.removeAttribute('src')
     }
+    ttsAudio.load()
   }
-  for (const url of session.pending) {
+  for (const url of session.pending || []) {
     URL.revokeObjectURL(url)
   }
   ttsSession = null
@@ -592,6 +807,7 @@ async function loadRelatedPosts() {
 // 相关博客等入口会在文章之间跳转；路由复用组件时需要重新加载
 watch(() => route.params.slug, (slug) => {
   if (!slug) return
+  stopSpeaking()
   post.value = null
   comments.value = []
   relatedPosts.value = []

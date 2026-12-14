@@ -124,14 +124,30 @@ npm run dev
 
 保持 `VITE_API_BASE_URL` 留空，dist 中所有请求走相对路径 `/api/...`，由生产服务器的 Nginx / Caddy 反向代理转发到真实后端。**无需重新构建前端即可切换后端。**
 
-Nginx 示例：
+Nginx 示例（文章朗读使用 WebSocket 流式接口 `/api/tts/ws`，需保留 Upgrade 头）：
 ```nginx
-location /api/ {
-    proxy_pass http://127.0.0.1:8080/;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    # ... 其他静态资源配置 ...
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8080/;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # 长文章流式朗读可能持续较久，避免默认 60s 无数据超时断开
+        proxy_read_timeout 300s;
+    }
 }
 ```
+> 若线上 Nginx 此前只配置了普通 HTTP 反代，上线前需同步补上 `map` 与 `Upgrade` / `Connection` 配置并执行 `nginx -s reload`。Caddy 的 `reverse_proxy` 会自动处理 WebSocket 升级，无需额外配置。
 
 **模式 B：前端直连**
 

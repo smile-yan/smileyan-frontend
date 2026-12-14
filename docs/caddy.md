@@ -71,7 +71,7 @@ handle /api/* {
 }
 ```
 
-将 `/api/*` 路径的请求反向代理到后端服务 localhost:8080。
+将 `/api/*` 路径的请求反向代理到后端服务 localhost:8080。Caddy 会自动处理文章朗读流式接口（`/api/tts/ws`）的 WebSocket 升级与长连接转发，无需额外指令。
 
 ### 3. SPA Fallback
 
