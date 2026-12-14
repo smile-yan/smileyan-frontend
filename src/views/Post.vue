@@ -174,7 +174,10 @@ const tocLeft = ref(0)
 // 朗读状态机：idle -> loading -> playing；ttsSession 持有本次朗读的
 // 中止控制器与待播音频队列，停止/切页时统一清理。
 const ttsState = ref('idle')
-const TTS_CHUNK_CHARS = 1800
+// 首块切到 1~2 句（约 120 字）保证几秒内开播；后续块控制在 240 字左右，
+// 利用首块播放时间逐块预取，避免大段请求在弱网或上游限流时卡几十秒。
+const TTS_FIRST_CHUNK_CHARS = 120
+const TTS_CHUNK_CHARS = 240
 const TTS_MAX_CHARS = 100000
 let ttsAudio = null
 let ttsSession = null
@@ -216,12 +219,15 @@ function stripMarkdown(text) {
   // 去除分割线 --- 及 Markdown 表格分隔行（如 | --- | :---: | --- |）
   result = result.replace(/^---+$/gm, '')
   result = result.replace(/^[ \t]*\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/gm, '')
-  // 去除代码块围栏 ```
-  result = result.replace(/^```[\w-]*$/gm, '')
+  // 去除围栏代码块、行内代码与数学公式，避免把源码或 LaTeX 命令逐字读出来
+  result = result.replace(/```[\s\S]*?```/g, '\n')
+  result = result.replace(/\$\$[\s\S]*?\$\$/g, ' ')
+  result = result.replace(/\$[^$\n]+\$/g, ' ')
   // 去除列表标记 - 或 * 或数字.
   result = result.replace(/^[\s]*[-*]\s+/gm, '')
   result = result.replace(/^[\s]*\d+\.\s+/gm, '')
-  // 去除 HTML 标签
+  // 去除 SVG 内嵌样式/脚本，再去除 HTML 标签
+  result = result.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
   result = result.replace(/<[^>]+>/g, '')
   // 去除多余空白
   result = result.replace(/\n{3,}/g, '\n\n')
@@ -234,10 +240,25 @@ function isSpeakable(text) {
   return /[\p{L}\p{N}]/u.test(text)
 }
 
-// 把纯文本按句子边界切成不超过 maxChars 的小块，逐块请求后端合成，
-// 既能首句秒开，又避免单次请求过大触发反代超时。相邻短段落（如列表项、
-// 内联 SVG 文字）合并进同一块，避免几千字的文章产生上百次请求。
-function splitSpeakText(text, maxChars) {
+// 超长段落优先在句号/问号等句末标点处断开，避免把一句话拦腰切断。
+function splitLongParagraph(para, limit) {
+  const pieces = []
+  let rest = para
+  while (rest.length > limit) {
+    const window = rest.slice(0, limit)
+    const matches = [...window.matchAll(/[。！？；!?;]/g)]
+    const last = matches[matches.length - 1]
+    const cut = last && last.index >= Math.floor(limit * 0.4) ? last.index + 1 : limit
+    pieces.push(rest.slice(0, cut).trim())
+    rest = rest.slice(cut).trim()
+  }
+  if (rest) pieces.push(rest)
+  return pieces
+}
+
+// 把纯文本切成可发音的小块：首块用 firstMaxChars（1~2 句）尽快开播，
+// 其余块合并相邻短段落到 maxChars，减少请求次数同时利用播放时间预取。
+function splitSpeakText(text, maxChars, firstMaxChars = maxChars) {
   const chunks = []
   let current = ''
   const flush = () => {
@@ -248,15 +269,16 @@ function splitSpeakText(text, maxChars) {
   for (const paragraph of text.split(/\n+/)) {
     const para = paragraph.trim()
     if (!para) continue
-    if ((current + '\n' + para).trim().length > maxChars && current) {
+    const limit = chunks.length === 0 ? firstMaxChars : maxChars
+    if ((current + '\n' + para).trim().length > limit && current) {
       flush()
     }
-    if (para.length > maxChars) {
+    if (para.length > limit) {
       flush()
-      for (let i = 0; i < para.length; i += maxChars) {
-        const piece = para.slice(i, i + maxChars).trim()
-        if (piece && isSpeakable(piece)) chunks.push(piece)
-      }
+      const pieces = splitLongParagraph(para, limit)
+      const tail = pieces.pop()
+      chunks.push(...pieces.filter(isSpeakable))
+      current = tail || ''
       continue
     }
     current = current ? `${current}\n${para}` : para
@@ -266,25 +288,31 @@ function splitSpeakText(text, maxChars) {
 }
 
 async function fetchChunkAudio(text, signal) {
-  try {
-    const response = await axios.post('/api/tts', { input: text }, {
-      responseType: 'blob',
-      timeout: 60000,
-      signal
-    })
-    if (!response.data || response.data.size === 0) {
-      throw new Error('Empty audio response')
+  const maxAttempts = 2
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await axios.post('/api/tts', { input: text }, {
+        responseType: 'blob',
+        timeout: 45000,
+        signal
+      })
+      if (!response.data || response.data.size === 0) {
+        throw new Error('Empty audio response')
+      }
+      return response.data
+    } catch (err) {
+      // responseType 为 blob 时，后端的 JSON 错误体也在 Blob 里，解析出来便于定位。
+      if (err.response?.data instanceof Blob && err.response.data.type.includes('application/json')) {
+        try {
+          const body = JSON.parse(await err.response.data.text())
+          if (body.error) err.message = body.error
+        } catch { /* 保留原始错误 */ }
+      }
+      const status = err.response?.status
+      const retryable = !signal.aborted && attempt < maxAttempts && status !== 400 && status !== 429
+      if (!retryable) throw err
+      console.warn(`TTS request failed (attempt ${attempt}/${maxAttempts}), retrying:`, err)
     }
-    return response.data
-  } catch (err) {
-    // responseType 为 blob 时，后端的 JSON 错误体也在 Blob 里，解析出来便于定位。
-    if (err.response?.data instanceof Blob && err.response.data.type.includes('application/json')) {
-      try {
-        const body = JSON.parse(await err.response.data.text())
-        if (body.error) err.message = body.error
-      } catch { /* 保留原始错误 */ }
-    }
-    throw err
   }
 }
 
@@ -307,7 +335,7 @@ async function startSpeaking() {
     ElMessage.warning('文章过长，只朗读开头部分内容')
   }
 
-  const chunks = splitSpeakText(text, TTS_CHUNK_CHARS)
+  const chunks = splitSpeakText(text, TTS_CHUNK_CHARS, TTS_FIRST_CHUNK_CHARS)
   if (chunks.length === 0) {
     ElMessage.warning('没有可朗读的内容')
     return
