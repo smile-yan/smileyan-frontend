@@ -1,5 +1,5 @@
 <template>
-  <div class="post-detail">
+  <div class="post-detail" :class="{ 'with-tts-player': ttsState !== 'idle' }">
     <div v-if="loading" class="loading">
       <el-skeleton :rows="10" animated />
     </div>
@@ -54,14 +54,15 @@
               </template>
             </el-dropdown>
             <el-button
-              :type="ttsState !== 'idle' ? 'danger' : 'primary'"
+              :type="ttsState === 'playing' || ttsState === 'idle' ? 'primary' : 'warning'"
               size="small"
               @click="toggleSpeak"
               circle
               :loading="ttsState === 'loading'"
-              :title="ttsState === 'playing' ? '停止朗读' : ttsState === 'loading' ? '正在合成语音…' : '朗读文章'"
+              :title="ttsButtonTitle"
             >
-              <span v-if="ttsState === 'playing'">■</span>
+              <el-icon v-if="ttsState === 'playing'"><VideoPause /></el-icon>
+              <el-icon v-else-if="ttsState === 'paused'"><VideoPlay /></el-icon>
               <span v-else-if="ttsState === 'idle'">🔊</span>
             </el-button>
           </div>
@@ -140,16 +141,30 @@
     <div v-else class="not-found">
       <el-empty description="文章不存在" />
     </div>
+
+    <TtsPlayerBar
+      v-if="ttsState !== 'idle'"
+      :state="ttsState"
+      :current-time="ttsCurrentTime"
+      :duration="ttsDuration"
+      :estimated="ttsDurationEstimated"
+      :seeking="ttsSeeking"
+      :title="post?.title || '文章朗读'"
+      @toggle="toggleSpeak"
+      @stop="stopSpeaking"
+      @seek="seekToTime"
+    />
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '../store/user'
-import { Edit, CopyDocument, Download } from '@element-plus/icons-vue'
+import { Edit, CopyDocument, Download, VideoPlay, VideoPause } from '@element-plus/icons-vue'
 import axios from '@/utils/axios'
 import { ElMessage } from 'element-plus'
+import TtsPlayerBar from '@/components/TtsPlayerBar.vue'
 import { initImageViewer as initNativeImageViewer, destroy as destroyNativeViewer } from '@/utils/imageViewer'
 import { initSvgViewer as initNativeSvgViewer, destroySvgViewer as destroyNativeSvgViewer } from '@/utils/svgViewer'
 import { initPptViewer as initNativePptViewer, destroyPptViewer as destroyNativePptViewer } from '@/utils/pptViewer'
@@ -171,13 +186,28 @@ const toc = ref([])
 const relatedPosts = ref([])
 const activeId = ref('')
 const tocLeft = ref(0)
-// 朗读状态机：idle -> loading -> playing；ttsSession 持有本次朗读的
+// 朗读状态机：idle -> loading -> playing <-> paused；ttsSession 持有本次朗读的
 // WebSocket / MSE 资源（或降级模式的中止控制器与待播队列），停止/切页时统一清理。
+// 流式合成期间总时长未知：用已合成块的精确时长 + 剩余字数按平均语速估算，
+// 拖拽到未合成区域时通过 WebSocket seek 指令让后端跳到目标块继续合成。
 const ttsState = ref('idle')
+const ttsCurrentTime = ref(0)
+const ttsDuration = ref(0)
+const ttsDurationEstimated = ref(true)
+const ttsSeeking = ref(false)
+const ttsButtonTitle = computed(() => {
+  switch (ttsState.value) {
+    case 'loading': return '正在合成语音…（点击停止）'
+    case 'playing': return '暂停朗读'
+    case 'paused': return '继续朗读'
+    default: return '朗读文章'
+  }
+})
 // 降级模式（不支持 MSE 的浏览器）按 240 字切块请求；流式模式由后端统一切块。
 const TTS_FIRST_CHUNK_CHARS = 120
 const TTS_CHUNK_CHARS = 240
 const TTS_MAX_CHARS = 100000
+const TTS_FALLBACK_SEC_PER_CHAR = 0.28
 let ttsAudio = null
 let ttsSession = null
 
@@ -316,11 +346,35 @@ async function fetchChunkAudio(text, signal) {
 }
 
 function toggleSpeak() {
-  if (ttsState.value !== 'idle') {
+  if (ttsState.value === 'idle') {
+    startSpeaking()
+  } else if (ttsState.value === 'loading') {
     stopSpeaking()
-    return
+  } else if (ttsState.value === 'playing') {
+    pauseSpeaking()
+  } else if (ttsState.value === 'paused') {
+    resumeSpeaking()
   }
-  startSpeaking()
+}
+
+function pauseSpeaking() {
+  if (ttsState.value !== 'playing' || !ttsAudio) return
+  ttsAudio.pause()
+  if (ttsSession && !ttsSession.seeking) {
+    ttsState.value = 'paused'
+  }
+}
+
+function resumeSpeaking() {
+  if (ttsState.value !== 'paused' || !ttsAudio) return
+  ttsAudio.play()
+    .then(() => {
+      if (ttsSession && !ttsSession.stopped) ttsState.value = 'playing'
+    })
+    .catch((err) => {
+      console.error('TTS resume failed:', err)
+      stopSpeaking()
+    })
 }
 
 function getTtsWsUrl() {
@@ -348,6 +402,10 @@ function startSpeaking() {
     text = text.slice(0, TTS_MAX_CHARS)
     ElMessage.warning('文章过长，只朗读开头部分内容')
   }
+  ttsCurrentTime.value = 0
+  ttsDuration.value = 0
+  ttsDurationEstimated.value = true
+  ttsSeeking.value = false
   if (canUseMseTts()) {
     startStreamingSpeak(text)
   } else {
@@ -359,6 +417,7 @@ function startSpeaking() {
 // 前端通过 MSE 边收边播，避免按段发起几十个 HTTP 请求触发 429。
 function startStreamingSpeak(text) {
   const session = {
+    mode: 'stream',
     stopped: false,
     ws: null,
     mediaSource: null,
@@ -367,7 +426,18 @@ function startStreamingSpeak(text) {
     queue: [],
     streamDone: false,
     startedPlayback: false,
-    failed: false
+    failed: false,
+    seeking: false,
+    totalChars: 0,
+    // 每块记录字数与已测得的精确时长（秒）。
+    chunks: [],
+    avgSecPerChar: 0,
+    timelineStartIndex: 0,
+    activeChunkIndex: 0,
+    appendingChunkIndex: null,
+    chunkStartInBuffer: 0,
+    completedChunkIndex: -1,
+    trimmed: false
   }
   ttsSession = session
   ttsState.value = 'loading'
@@ -385,7 +455,7 @@ function startStreamingSpeak(text) {
   session.ws = ws
   ws.binaryType = 'arraybuffer'
 
-  ttsAudio = new Audio()
+  bindAudioProgressEvents(session)
   ttsAudio.addEventListener('ended', () => {
     if (!session.stopped) stopSpeaking()
   })
@@ -395,7 +465,6 @@ function startStreamingSpeak(text) {
       stopSpeaking()
     }
   })
-  ttsAudio.addEventListener('timeupdate', () => trimMseBuffer(session))
 
   const fail = (message) => {
     if (session.stopped || session.failed) return
@@ -422,15 +491,27 @@ function startStreamingSpeak(text) {
         return
       }
       if (msg.type === 'started') {
+        session.totalChars = msg.total_chars || text.length
+        session.chunks = (msg.chunk_chars || []).map((chars) => ({ chars, duration: null }))
+        updateTtsProgress(session)
         setupMsePipeline(session)
+      } else if (msg.type === 'chunk_start') {
+        session.activeChunkIndex = msg.index
+      } else if (msg.type === 'chunk_done') {
+        session.completedChunkIndex = msg.index
+        recordAppendedChunk(session)
+        updateTtsProgress(session)
+      } else if (msg.type === 'seeked') {
+        resetMseAfterSeek(session, msg.index)
       } else if (msg.type === 'done') {
         session.streamDone = true
         maybeEndStream(session)
+        updateTtsProgress(session)
       } else if (msg.type === 'error') {
         fail(msg.status === 429 ? '朗读请求过于频繁，请稍后再试' : (msg.message || '语音合成失败，请稍后再试'))
       }
     } else if (event.data instanceof ArrayBuffer) {
-      session.queue.push(new Uint8Array(event.data))
+      session.queue.push({ index: session.activeChunkIndex, data: new Uint8Array(event.data) })
       flushMseQueue(session)
     }
   }
@@ -445,16 +526,49 @@ function startStreamingSpeak(text) {
   }
 }
 
+function bindAudioProgressEvents(session) {
+  ttsAudio = new Audio()
+  ttsAudio.addEventListener('timeupdate', () => {
+    if (session.mode === 'stream') trimMseBuffer(session)
+    updateTtsProgress(session)
+  })
+  ttsAudio.addEventListener('loadedmetadata', () => {
+    if (session.mode === 'chunked' && session.chunks[session.currentIndex]) {
+      const dur = ttsAudio.duration
+      if (Number.isFinite(dur) && dur > 0) {
+        session.chunks[session.currentIndex].duration = dur
+      }
+    }
+    updateTtsProgress(session)
+  })
+  ttsAudio.addEventListener('durationchange', () => updateTtsProgress(session))
+  ttsAudio.addEventListener('play', () => {
+    if (!session.stopped) {
+      ttsSeeking.value = false
+      session.seeking = false
+      ttsState.value = 'playing'
+    }
+  })
+  ttsAudio.addEventListener('pause', () => {
+    if (!session.stopped && !session.seeking && ttsState.value === 'playing') {
+      ttsState.value = 'paused'
+    }
+  })
+}
+
 function setupMsePipeline(session) {
   const mediaSource = new MediaSource()
   session.mediaSource = mediaSource
+  session.sourceBuffer = null
   session.objectUrl = URL.createObjectURL(mediaSource)
   mediaSource.addEventListener('sourceopen', () => {
-    if (session.stopped || mediaSource.readyState !== 'open') return
+    if (session.stopped || session.mediaSource !== mediaSource || mediaSource.readyState !== 'open') return
     try {
       const sourceBuffer = mediaSource.addSourceBuffer('audio/mpeg')
       session.sourceBuffer = sourceBuffer
       sourceBuffer.addEventListener('updateend', () => {
+        if (session.stopped || session.mediaSource !== mediaSource) return
+        recordAppendedChunk(session)
         flushMseQueue(session)
         maybeEndStream(session)
       })
@@ -476,15 +590,89 @@ function setupMsePipeline(session) {
   ttsAudio.src = session.objectUrl
 }
 
+function resetMseAfterSeek(session, index) {
+  if (session.stopped) return
+  session.queue = []
+  session.streamDone = false
+  session.startedPlayback = false
+  session.timelineStartIndex = index
+  session.activeChunkIndex = index
+  session.appendingChunkIndex = null
+  session.chunkStartInBuffer = 0
+  session.completedChunkIndex = index - 1
+  session.seeking = true
+  ttsSeeking.value = true
+  ttsCurrentTime.value = getTimelineBase(session)
+  if (session.mediaSource?.readyState === 'open') {
+    try {
+      session.mediaSource.endOfStream()
+    } catch { /* 已关闭 */ }
+  }
+  if (session.objectUrl) {
+    URL.revokeObjectURL(session.objectUrl)
+  }
+  ttsAudio.pause()
+  ttsState.value = 'loading'
+  setupMsePipeline(session)
+}
+
+function getBufferedStart(session) {
+  const sb = session.sourceBuffer
+  if (!sb || session.stopped) return 0
+  try {
+    return sb.buffered.length > 0 ? sb.buffered.start(0) : 0
+  } catch {
+    return 0
+  }
+}
+
+function getBufferedEnd(session) {
+  const sb = session.sourceBuffer
+  if (!sb || session.stopped) return 0
+  try {
+    if (sb.buffered.length === 0) return 0
+    return sb.buffered.end(sb.buffered.length - 1)
+  } catch {
+    // SourceBuffer 已从 MediaSource 移除（停止或 seek 重建期间）。
+    return 0
+  }
+}
+
+function recordAppendedChunk(session) {
+  const sb = session.sourceBuffer
+  if (!sb || session.stopped || session.appendingChunkIndex == null) return
+  try {
+    if (sb.updating) return
+  } catch {
+    return
+  }
+  const index = session.appendingChunkIndex
+  const end = getBufferedEnd(session)
+  const duration = end - session.chunkStartInBuffer
+  if (duration > 0 && session.chunks[index]) {
+    session.chunks[index].duration = duration
+  }
+  session.appendingChunkIndex = null
+}
+
 function flushMseQueue(session) {
   const { sourceBuffer, queue } = session
   if (!sourceBuffer || sourceBuffer.updating || session.stopped) return
   if (queue.length === 0) {
+    recordAppendedChunk(session)
     maybeEndStream(session)
+    updateTtsProgress(session)
     return
   }
+  const item = queue[0]
+  if (session.appendingChunkIndex !== item.index) {
+    recordAppendedChunk(session)
+    session.appendingChunkIndex = item.index
+    session.chunkStartInBuffer = getBufferedEnd(session)
+  }
   try {
-    sourceBuffer.appendBuffer(queue.shift())
+    sourceBuffer.appendBuffer(item.data)
+    queue.shift()
   } catch (err) {
     console.error('MSE appendBuffer failed:', err)
     if (!session.stopped) {
@@ -495,6 +683,8 @@ function flushMseQueue(session) {
   }
   if (!session.startedPlayback) {
     session.startedPlayback = true
+    session.seeking = false
+    ttsSeeking.value = false
     ttsState.value = 'playing'
     ttsAudio.play().catch((err) => {
       console.error('TTS playback failed:', err)
@@ -508,6 +698,7 @@ function maybeEndStream(session) {
   const { mediaSource, sourceBuffer } = session
   if (!mediaSource || mediaSource.readyState !== 'open') return
   if (sourceBuffer?.updating) return
+  recordAppendedChunk(session)
   try {
     mediaSource.endOfStream()
   } catch (err) {
@@ -515,41 +706,141 @@ function maybeEndStream(session) {
   }
 }
 
-// 播放进度远超缓冲末尾时丢弃已播旧数据，避免长文章在移动端占用过多内存。
+// 长文章保留约 5 分钟已播缓冲以支持即时回退；更久之前的旧数据丢弃避免占用过多内存，
+// 回退到被清理的位置时会自动走 WebSocket seek 从 Redis 缓存重新拉取。
 function trimMseBuffer(session) {
   const sb = session.sourceBuffer
-  if (!sb || sb.updating || sb.buffered.length === 0 || session.stopped) return
-  const current = ttsAudio.currentTime
-  const end = sb.buffered.end(sb.buffered.length - 1)
-  if (end - current > 90 && sb.buffered.start(0) < current - 30) {
-    try {
-      sb.remove(0, current - 15)
-    } catch { /* 忽略清理失败，不影响播放 */ }
+  if (!sb || session.stopped) return
+  try {
+    if (sb.updating || sb.buffered.length === 0) return
+    const current = ttsAudio.currentTime
+    const end = sb.buffered.end(sb.buffered.length - 1)
+    if (end - current > 600 && sb.buffered.start(0) < current - 300) {
+      session.trimmed = true
+      sb.remove(0, current - 120)
+    }
+  } catch { /* 忽略清理失败或已分离的 SourceBuffer，不影响播放 */ }
+}
+
+function getTimelineBase(session) {
+  const rate = session.avgSecPerChar || TTS_FALLBACK_SEC_PER_CHAR
+  let base = 0
+  for (let i = 0; i < session.timelineStartIndex; i++) {
+    const chunk = session.chunks[i]
+    if (chunk) base += chunk.duration ?? chunk.chars * rate
+  }
+  return base
+}
+
+function updateTtsProgress(session) {
+  if (session.stopped) return
+  const base = getTimelineBase(session)
+  ttsCurrentTime.value = base + (ttsAudio.currentTime || 0)
+
+  let knownSec = 0
+  let knownChars = 0
+  for (const chunk of session.chunks) {
+    if (chunk.duration > 0) {
+      knownSec += chunk.duration
+      knownChars += chunk.chars
+    }
+  }
+  if (knownChars > 0) {
+    session.avgSecPerChar = knownSec / knownChars
+  }
+  const remainingChars = Math.max(0, session.totalChars - knownChars)
+  if (knownChars > 0) {
+    ttsDuration.value = knownSec + remainingChars * session.avgSecPerChar
+    ttsDurationEstimated.value = remainingChars > 0
+  } else {
+    ttsDurationEstimated.value = true
+  }
+  if (
+    session.mode === 'stream' &&
+    session.streamDone &&
+    !session.trimmed &&
+    session.timelineStartIndex === 0 &&
+    Number.isFinite(ttsAudio.duration) &&
+    ttsAudio.duration > 0
+  ) {
+    ttsDuration.value = ttsAudio.duration
+    ttsDurationEstimated.value = false
   }
 }
 
-// 降级方案：不支持 MSE 的浏览器按块请求 HTTP /api/tts。
-async function startChunkedSpeaking(text) {
+function findChunkIndexAtTime(session, target) {
+  const rate = session.avgSecPerChar || TTS_FALLBACK_SEC_PER_CHAR
+  let acc = 0
+  for (let i = 0; i < session.chunks.length; i++) {
+    const chunk = session.chunks[i]
+    const dur = chunk.duration ?? chunk.chars * rate
+    if (target < acc + dur || i === session.chunks.length - 1) return i
+    acc += dur
+  }
+  return 0
+}
+
+function seekToTime(target) {
+  const session = ttsSession
+  if (!session || session.stopped || ttsState.value === 'idle') return
+  const maxTime = ttsDuration.value
+  if (!(maxTime > 0)) return
+  const clamped = Math.min(Math.max(0, target), Math.max(0, maxTime - 0.2))
+  const base = getTimelineBase(session)
+  const bufferedStart = base + getBufferedStart(session)
+  const bufferedEnd = base + getBufferedEnd(session)
+
+  if (session.mode === 'stream' && clamped >= bufferedStart - 0.05 && clamped <= bufferedEnd - 0.05) {
+    ttsAudio.currentTime = Math.max(0, clamped - base)
+    ttsCurrentTime.value = clamped
+    return
+  }
+  if (session.mode === 'stream' && (session.streamDone || session.ws?.readyState !== WebSocket.OPEN)) {
+    if (Number.isFinite(ttsAudio.duration)) {
+      ttsAudio.currentTime = Math.min(Math.max(0, clamped - base), Math.max(0, ttsAudio.duration - 0.1))
+      ttsCurrentTime.value = clamped
+    }
+    return
+  }
+
+  const index = findChunkIndexAtTime(session, clamped)
+  if (session.mode === 'stream') {
+    session.seeking = true
+    ttsSeeking.value = true
+    ttsAudio.pause()
+    ttsState.value = 'loading'
+    session.ws.send(JSON.stringify({ type: 'seek', index }))
+  } else {
+    seekChunked(session, index)
+  }
+}
+
+// 降级方案：不支持 MSE 的浏览器按块请求 HTTP /api/tts，同样支持按块跳转。
+function startChunkedSpeaking(text) {
   const chunks = splitSpeakText(text, TTS_CHUNK_CHARS, TTS_FIRST_CHUNK_CHARS)
   if (chunks.length === 0) {
     ElMessage.warning('没有可朗读的内容')
     return
   }
   const session = {
+    mode: 'chunked',
     stopped: false,
     controller: new AbortController(),
-    // 已合成待播放的音频 Blob 队列。
-    pending: [],
-    // 播放速度追上合成速度时为 true，新块到达要立即开播。
-    waiting: false
+    playToken: 0,
+    currentIndex: 0,
+    totalChars: chunks.reduce((sum, c) => sum + c.length, 0),
+    chunks: chunks.map((c) => ({ text: c, chars: c.length, duration: null })),
+    chunkUrls: [],
+    finished: false,
+    failed: false
   }
   ttsSession = session
   ttsState.value = 'loading'
 
-  ttsAudio = new Audio()
+  bindAudioProgressEvents(session)
   ttsAudio.addEventListener('ended', () => {
     if (session.stopped) return
-    playNextChunk(session)
+    playChunkAt(session, session.currentIndex + 1)
   })
   ttsAudio.addEventListener('error', () => {
     if (!session.stopped) {
@@ -558,64 +849,65 @@ async function startChunkedSpeaking(text) {
     }
   })
 
-  const feed = (blob) => {
-    const url = URL.createObjectURL(blob)
-    session.pending.push(url)
-    if (session.waiting) {
-      session.waiting = false
-      playNextChunk(session)
-    }
-  }
+  playChunkAt(session, 0)
+  prefetchChunked(session, 1)
+}
+
+async function playChunkAt(session, index) {
+  if (session.stopped || index >= session.chunks.length) return
+  const token = ++session.playToken
+  session.currentIndex = index
+  session.finished = false
+  ttsState.value = 'loading'
+  updateTtsProgress(session)
 
   try {
-    // 首块单独等待，合成完成即刻开播；首块失败则整次朗读失败。
-    const first = await fetchChunkAudio(chunks[0], session.controller.signal)
-    if (session.stopped) return
-    ttsState.value = 'playing'
-    feed(first)
-
-    // 剩余块后台逐个预取；单块失败跳过继续播，不中断整篇文章。
-    for (let i = 1; i < chunks.length; i++) {
-      try {
-        const blob = await fetchChunkAudio(chunks[i], session.controller.signal)
-        if (session.stopped) return
-        feed(blob)
-      } catch (err) {
-        if (session.stopped || session.controller.signal.aborted) return
-        console.warn(`TTS chunk ${i + 1}/${chunks.length} failed, skipped:`, err)
+    let url = session.chunkUrls[index]
+    if (!url) {
+      const blob = await fetchChunkAudio(session.chunks[index].text, session.controller.signal)
+      if (session.stopped || token !== session.playToken) return
+      url = URL.createObjectURL(blob)
+      session.chunkUrls[index] = url
+    }
+    if (session.stopped || token !== session.playToken) return
+    ttsAudio.src = url
+    ttsAudio.play().catch((err) => {
+      if (!session.stopped && token === session.playToken) {
+        console.error('TTS playback failed:', err)
+        stopSpeaking()
       }
-    }
-    session.waiting = false
-    if (session.pending.length === 0) {
-      stopSpeaking()
-    } else {
-      session.waiting = true
-    }
+    })
   } catch (err) {
-    if (session.stopped || session.controller.signal.aborted) return
+    if (session.stopped || session.controller.signal.aborted || token !== session.playToken) return
     console.error('TTS synthesis failed:', err)
     ElMessage.error(err.response?.status === 429 ? '朗读请求过于频繁，请稍后再试' : '语音合成失败，请稍后再试')
     stopSpeaking()
   }
 }
 
-function playNextChunk(session) {
-  if (session.stopped) return
-  const url = session.pending.shift()
-  if (!url) {
-    session.waiting = true
-    return
-  }
-  if (ttsAudio.src) {
-    URL.revokeObjectURL(ttsAudio.src)
-  }
-  ttsAudio.src = url
-  ttsAudio.play().catch((err) => {
-    if (!session.stopped) {
-      console.error('TTS playback failed:', err)
-      stopSpeaking()
+async function prefetchChunked(session, startIndex) {
+  const controller = session.controller
+  for (let i = startIndex; i < session.chunks.length; i++) {
+    if (session.stopped || controller.signal.aborted) return
+    if (session.chunkUrls[i]) continue
+    try {
+      const blob = await fetchChunkAudio(session.chunks[i].text, controller.signal)
+      if (session.stopped || controller.signal.aborted) return
+      session.chunkUrls[i] = URL.createObjectURL(blob)
+    } catch (err) {
+      if (session.stopped || controller.signal.aborted) return
+      console.warn(`TTS chunk ${i + 1}/${session.chunks.length} failed, skipped:`, err)
     }
-  })
+  }
+}
+
+function seekChunked(session, index) {
+  session.controller.abort()
+  session.controller = new AbortController()
+  session.playToken++
+  ttsAudio.pause()
+  playChunkAt(session, index)
+  prefetchChunked(session, index + 1)
 }
 
 function stopSpeaking() {
@@ -644,16 +936,25 @@ function stopSpeaking() {
   }
   if (ttsAudio) {
     ttsAudio.pause()
-    if (ttsAudio.src) {
-      if (!session.objectUrl) URL.revokeObjectURL(ttsAudio.src)
+    if (ttsAudio.src && ttsAudio.src !== session.objectUrl) {
+      // 降级模式下 object URL 由 session.chunkUrls 统一释放。
+      if (!session.chunkUrls?.includes(ttsAudio.src)) URL.revokeObjectURL(ttsAudio.src)
       ttsAudio.removeAttribute('src')
     }
     ttsAudio.load()
+    ttsAudio = null
+  }
+  for (const url of session.chunkUrls || []) {
+    if (url) URL.revokeObjectURL(url)
   }
   for (const url of session.pending || []) {
     URL.revokeObjectURL(url)
   }
   ttsSession = null
+  ttsCurrentTime.value = 0
+  ttsDuration.value = 0
+  ttsDurationEstimated.value = true
+  ttsSeeking.value = false
   ttsState.value = 'idle'
 }
 
@@ -892,6 +1193,17 @@ function handleExport(command) {
 <style scoped>
 .post-detail {
   width: 100%;
+}
+
+/* 底部悬浮播放器显示时预留空间，避免遮挡页脚内容 */
+.post-detail.with-tts-player {
+  padding-bottom: 76px;
+}
+
+@media (max-width: 640px) {
+  .post-detail.with-tts-player {
+    padding-bottom: 68px;
+  }
 }
 
 .post-container {
