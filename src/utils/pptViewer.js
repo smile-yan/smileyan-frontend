@@ -140,6 +140,8 @@ function injectStyles() {
     .html-ppt-overlay {
       position: fixed;
       inset: 0;
+      height: 100%;
+      height: 100dvh;
       background: rgba(10, 16, 26, 0.92);
       display: flex;
       flex-direction: column;
@@ -152,6 +154,19 @@ function injectStyles() {
     .html-ppt-overlay.active {
       opacity: 1;
       visibility: visible;
+    }
+
+    /* 覆盖内嵌卡片样式，让顶栏 / 舞台 / 底栏在视口高度内做纵向 flex 布局 */
+    .html-ppt-overlay > .html-ppt-player {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      margin: 0;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      box-shadow: none;
     }
 
     .html-ppt-overlay-header {
@@ -203,18 +218,22 @@ function injectStyles() {
     .html-ppt-overlay-stage {
       flex: 1;
       min-height: 0;
+      width: 100%;
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 0 24px;
+      padding: 16px 24px;
+      box-sizing: border-box;
+      container-type: size;
     }
 
+    /* 按可用高度与宽度等比收缩 16:9 舞台，避免窗口较矮时裁掉幻灯片底部 */
     .html-ppt-overlay-stage .html-ppt-player-stage {
-      width: 100%;
-      max-width: 1600px;
-      height: 100%;
-      max-height: 100%;
-      aspect-ratio: auto;
+      width: min(100%, calc((100dvh - 165px) * 16 / 9), 1600px);
+      width: min(100%, calc(100cqh * 16 / 9), 1600px);
+      height: auto;
+      max-height: none;
+      aspect-ratio: 16 / 9;
       border-radius: 8px;
       overflow: hidden;
       box-shadow: 0 24px 80px rgba(0, 0, 0, 0.5);
@@ -225,7 +244,7 @@ function injectStyles() {
       align-items: center;
       justify-content: center;
       gap: 14px;
-      padding: 14px 24px 20px;
+      padding: 14px 24px calc(20px + env(safe-area-inset-bottom, 0px));
       flex-shrink: 0;
     }
 
@@ -250,8 +269,19 @@ function injectStyles() {
     }
 
     @media (max-width: 640px) {
+      .html-ppt-overlay-header {
+        padding: 10px 12px;
+        gap: 10px;
+      }
+      .html-ppt-overlay-title {
+        font-size: 15px;
+      }
       .html-ppt-overlay-stage {
-        padding: 0 8px;
+        padding: 8px;
+      }
+      .html-ppt-overlay-toolbar {
+        padding: 10px 12px calc(14px + env(safe-area-inset-bottom, 0px));
+        gap: 10px;
       }
     }
   `
@@ -424,7 +454,14 @@ function buildPlayer(deck, isOverlay, startIndex = 0) {
   }
 
   player.appendChild(header)
-  player.appendChild(stage)
+  if (isOverlay) {
+    const overlayStage = document.createElement('div')
+    overlayStage.className = 'html-ppt-overlay-stage'
+    overlayStage.appendChild(stage)
+    player.appendChild(overlayStage)
+  } else {
+    player.appendChild(stage)
+  }
   player.appendChild(toolbar)
   goTo(Math.min(Math.max(startIndex, 0), deck.slides.length - 1))
 
