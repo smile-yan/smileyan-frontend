@@ -428,6 +428,7 @@ function startStreamingSpeak(text) {
     startedPlayback: false,
     failed: false,
     seeking: false,
+    supportsSeek: false,
     totalChars: 0,
     // 每块记录字数与已测得的精确时长（秒）。
     chunks: [],
@@ -457,7 +458,7 @@ function startStreamingSpeak(text) {
 
   bindAudioProgressEvents(session)
   ttsAudio.addEventListener('ended', () => {
-    if (!session.stopped) stopSpeaking()
+    if (!session.stopped && !session.seeking) stopSpeaking()
   })
   ttsAudio.addEventListener('error', () => {
     if (!session.stopped) {
@@ -492,6 +493,8 @@ function startStreamingSpeak(text) {
       }
       if (msg.type === 'started') {
         session.totalChars = msg.total_chars || text.length
+        // chunk_chars 与后端 seek 支持同期引入；旧后端没有该字段，不能向其发送 seek。
+        session.supportsSeek = Array.isArray(msg.chunk_chars) && msg.chunk_chars.length > 0
         session.chunks = (msg.chunk_chars || []).map((chars) => ({ chars, duration: null }))
         updateTtsProgress(session)
         setupMsePipeline(session)
@@ -520,8 +523,9 @@ function startStreamingSpeak(text) {
     console.warn('TTS WebSocket encountered an error')
   }
 
-  ws.onclose = () => {
+  ws.onclose = (event) => {
     if (session.stopped || session.streamDone || session.failed) return
+    console.warn(`TTS WebSocket closed unexpectedly (code=${event.code}, reason=${event.reason || 'none'})`)
     fail(session.startedPlayback ? '语音连接已中断' : '语音合成失败，请稍后再试')
   }
 }
@@ -561,7 +565,15 @@ function setupMsePipeline(session) {
   session.mediaSource = mediaSource
   session.sourceBuffer = null
   session.objectUrl = URL.createObjectURL(mediaSource)
+  // 某些浏览器复用 <audio> 重新挂载 MediaSource 时可能不触发 sourceopen，超时兜底避免一直卡在加载态。
+  const openTimer = setTimeout(() => {
+    if (session.stopped || session.mediaSource !== mediaSource || session.sourceBuffer) return
+    console.error('MSE sourceopen timed out')
+    ElMessage.error('语音播放器初始化超时，请重试')
+    stopSpeaking()
+  }, 15000)
   mediaSource.addEventListener('sourceopen', () => {
+    clearTimeout(openTimer)
     if (session.stopped || session.mediaSource !== mediaSource || mediaSource.readyState !== 'open') return
     try {
       const sourceBuffer = mediaSource.addSourceBuffer('audio/mpeg')
@@ -603,6 +615,11 @@ function resetMseAfterSeek(session, index) {
   session.seeking = true
   ttsSeeking.value = true
   ttsCurrentTime.value = getTimelineBase(session)
+  // 先暂停并卸载旧 src 再撤销 object URL，让 <audio> 完全脱离旧 MediaSource，
+  // 避免部分浏览器残留旧缓冲或误触发 ended/error。
+  ttsAudio.pause()
+  ttsAudio.removeAttribute('src')
+  ttsAudio.load()
   if (session.mediaSource?.readyState === 'open') {
     try {
       session.mediaSource.endOfStream()
@@ -611,7 +628,6 @@ function resetMseAfterSeek(session, index) {
   if (session.objectUrl) {
     URL.revokeObjectURL(session.objectUrl)
   }
-  ttsAudio.pause()
   ttsState.value = 'loading'
   setupMsePipeline(session)
 }
@@ -638,7 +654,9 @@ function getBufferedEnd(session) {
   }
 }
 
-function recordAppendedChunk(session) {
+// MSE 的 updateend 每追加一小帧 MP3 都会触发，不能把第一帧的时长当成整块时长；
+// 需等后端发完该块（completedChunkIndex >= index）且队列中该块的帧全部追加完再结算。
+function recordAppendedChunk(session, force = false) {
   const sb = session.sourceBuffer
   if (!sb || session.stopped || session.appendingChunkIndex == null) return
   try {
@@ -647,12 +665,16 @@ function recordAppendedChunk(session) {
     return
   }
   const index = session.appendingChunkIndex
+  const chunkFinished = force || session.streamDone ||
+    (session.completedChunkIndex >= index && !session.queue.some((item) => item.index === index))
+  if (!chunkFinished) return
   const end = getBufferedEnd(session)
   const duration = end - session.chunkStartInBuffer
   if (duration > 0 && session.chunks[index]) {
     session.chunks[index].duration = duration
   }
   session.appendingChunkIndex = null
+  updateTtsProgress(session)
 }
 
 function flushMseQueue(session) {
@@ -666,7 +688,7 @@ function flushMseQueue(session) {
   }
   const item = queue[0]
   if (session.appendingChunkIndex !== item.index) {
-    recordAppendedChunk(session)
+    recordAppendedChunk(session, true)
     session.appendingChunkIndex = item.index
     session.chunkStartInBuffer = getBufferedEnd(session)
   }
@@ -752,6 +774,10 @@ function updateTtsProgress(session) {
   if (knownChars > 0) {
     ttsDuration.value = knownSec + remainingChars * session.avgSecPerChar
     ttsDurationEstimated.value = remainingChars > 0
+  } else if (session.mode === 'stream' && session.totalChars > 0) {
+    // 首块尚未合成完时先按默认语速给出全文预估时长，让进度条一开始就能拖拽。
+    ttsDuration.value = remainingChars * TTS_FALLBACK_SEC_PER_CHAR
+    ttsDurationEstimated.value = true
   } else {
     ttsDurationEstimated.value = true
   }
@@ -805,6 +831,15 @@ function seekToTime(target) {
 
   const index = findChunkIndexAtTime(session, clamped)
   if (session.mode === 'stream') {
+    if (!session.supportsSeek) {
+      // 旧后端不支持 seek 指令，直接发送会导致连接被关闭；仅在本地缓冲内跳转并提示。
+      if (Number.isFinite(ttsAudio.duration) && ttsAudio.duration > 0) {
+        ttsAudio.currentTime = Math.min(Math.max(0, clamped - base), Math.max(0, ttsAudio.duration - 0.1))
+        ttsCurrentTime.value = clamped
+      }
+      ElMessage.warning('当前语音服务版本较旧，请重启后端以支持进度跳转')
+      return
+    }
     session.seeking = true
     ttsSeeking.value = true
     ttsAudio.pause()
