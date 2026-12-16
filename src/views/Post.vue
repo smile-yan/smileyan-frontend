@@ -170,6 +170,7 @@ import { initSvgViewer as initNativeSvgViewer, destroySvgViewer as destroyNative
 import { initPptViewer as initNativePptViewer, destroyPptViewer as destroyNativePptViewer } from '@/utils/pptViewer'
 import { typesetMathJax } from '@/utils/mathjax'
 import { copyText, exportPostAsMarkdown, exportPostAsHtml, printPost } from '@/utils/postExport'
+import { stripMarkdown } from '@/utils/ttsText'
 
 const route = useRoute()
 const router = useRouter()
@@ -227,41 +228,6 @@ function initImageViewer() {
       console.error('Error initializing native image viewer:', e)
     }
   })
-}
-
-function stripMarkdown(text) {
-  if (!text) return ''
-  // 去除 Markdown 标记
-  let result = text
-  // 去除标题标记 # 等
-  result = result.replace(/^#{1,6}\s+/gm, '')
-  // 去除加粗 ** 等
-  result = result.replace(/\*\*/g, '')
-  // 去除斜体 * 等
-  result = result.replace(/\*/g, '')
-  // 去除行内代码 ` 等
-  result = result.replace(/`/g, '')
-  // 去除链接文字 [text](url) -> text
-  result = result.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-  // 去除图片 ![alt](url)
-  result = result.replace(/!\[[^\]]*\]\([^)]+\)/g, '')
-  // 去除分割线 --- 及 Markdown 表格分隔行（如 | --- | :---: | --- |）
-  result = result.replace(/^---+$/gm, '')
-  result = result.replace(/^[ \t]*\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/gm, '')
-  // 去除围栏代码块、行内代码与数学公式，避免把源码或 LaTeX 命令逐字读出来
-  result = result.replace(/```[\s\S]*?```/g, '\n')
-  result = result.replace(/\$\$[\s\S]*?\$\$/g, ' ')
-  result = result.replace(/\$[^$\n]+\$/g, ' ')
-  // 去除列表标记 - 或 * 或数字.
-  result = result.replace(/^[\s]*[-*]\s+/gm, '')
-  result = result.replace(/^[\s]*\d+\.\s+/gm, '')
-  // 去除 SVG 内嵌样式/脚本，再去除 HTML 标签
-  result = result.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
-  result = result.replace(/<[^>]+>/g, '')
-  // 去除多余空白
-  result = result.replace(/\n{3,}/g, '\n\n')
-  result = result.trim()
-  return result
 }
 
 // 纯标点/符号（如表格残片、分割线）没有可发音内容，微软 Edge TTS 会返回空音频。
