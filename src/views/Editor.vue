@@ -152,6 +152,8 @@ import { useUserStore } from '../store/user'
 import axios from '@/utils/axios'
 import { ElMessage } from 'element-plus'
 import MarkdownIt from 'markdown-it'
+import { cjkEmphasisPlugin } from '@/utils/cjkEmphasis'
+import { svgBlockPlugin } from '@/utils/svgBlock'
 import { initSvgViewer, destroySvgViewer } from '@/utils/svgViewer'
 import { typesetMathJax } from '@/utils/mathjax'
 
@@ -165,7 +167,7 @@ const returnUrl = computed(() => {
   return url ? decodeURIComponent(url) : '/admin/posts'
 })
 
-const md = new MarkdownIt({ html: true, linkify: true, typographer: true })
+const md = new MarkdownIt({ html: true, linkify: true, typographer: true }).use(cjkEmphasisPlugin).use(svgBlockPlugin)
 
 function postProcessHTML(html) {
   html = html.replace(/<ul>/g, '<ul class="article-list">')
