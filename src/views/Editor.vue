@@ -1056,6 +1056,8 @@ function onGlobalKeydown(e) {
   width: 100%;
   padding: 36px 16px;
   font: 14.5px/1.75 var(--f-mono);
+  /* JetBrains Mono 的 calt 编程连字会把 != 显示成 ≠；源码编辑必须逐字符原样显示 */
+  font-variant-ligatures: none;
   color: var(--ed-text);
   background: var(--ed-bg);
   border: none;
@@ -1145,6 +1147,7 @@ function onGlobalKeydown(e) {
   display: block;
   width: 100%;
   font: 14px/1.65 var(--f-mono);
+  font-variant-ligatures: none;
   color: var(--ed-text);
   background: var(--ed-surface);
   border: 1.5px solid var(--ed-accent);
@@ -1215,6 +1218,7 @@ function onGlobalKeydown(e) {
   font-size: .875em; background: #f6f8fa;
   padding: .15em .4em; border-radius: 3px;
   border: 1px solid #e2e2e2; color: #0550ae;
+  font-variant-ligatures: none;
 }
 :deep(pre) {
   margin: 1em 0; border-radius: 8px;

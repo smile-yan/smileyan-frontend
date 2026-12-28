@@ -1473,6 +1473,8 @@ function handleExport(command) {
 
 :deep(.article-content code:not(pre code)) {
   color: #2672c5 !important;
+  /* 行内代码同样禁用编程连字（!=、-> 等必须原样显示） */
+  font-variant-ligatures: none;
 }
 
 :deep(.article-h1) {
@@ -1552,6 +1554,9 @@ function handleExport(command) {
   padding: 0;
   font-family: 'JetBrains Mono', 'Monaco', 'Menlo', 'Consolas', monospace;
   font-size: 14px;
+  /* JetBrains Mono 默认开启 calt 编程连字（!= → ≠、<= → ≤、-> → → 等），
+     代码必须逐字符原样显示，禁止连字避免读者误以为内容被转义 */
+  font-variant-ligatures: none;
 }
 
 :deep(.article-image) {

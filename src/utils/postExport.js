@@ -50,6 +50,7 @@ blockquote p, .article-blockquote p, .article-blockquote .article-p { margin: 0;
   padding: 2px 6px;
   border-radius: 4px;
   font-size: 0.9em;
+  font-variant-ligatures: none;
 }
 
 pre, .code-block {
@@ -66,6 +67,8 @@ pre code, .code-block code {
   font-family: 'JetBrains Mono', Monaco, Menlo, Consolas, monospace;
   font-size: 14px;
   line-height: 1.6;
+  /* 禁止 JetBrains Mono 的编程连字（!= → ≠ 等），导出的代码须逐字符原样显示 */
+  font-variant-ligatures: none;
 }
 
 table, .article-table {
