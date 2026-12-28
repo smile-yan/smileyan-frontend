@@ -1581,13 +1581,17 @@ function handleExport(command) {
   text-align: center;
 }
 
-/* 表格样式 - Typora 风格 */
+/* 表格样式 - Typora 风格
+   border-collapse: collapse 时 overflow 在 table 上无效（等同 visible），
+   宽表格会把整个页面撑宽；改成 display: block 让表格自身成为横向滚动容器，
+   超宽时表格内部滚动，页面宽度不再被撑破（与 Editor 预览的写法一致） */
 :deep(.article-table) {
   border-collapse: collapse;
   width: 100%;
   margin: 16px 0;
   font-size: 14px;
-  overflow: hidden;
+  display: block;
+  overflow-x: auto;
   border-radius: 6px;
   box-shadow: 0 0 0 1px #e5e9f2;
 }
@@ -1602,6 +1606,22 @@ function handleExport(command) {
   border: 1px solid #e5e9f2;
   text-align: left;
   line-height: 1.8;
+  /* 长单词/行内代码在单元格内折行，避免把列撑到容器外 */
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+/* 移动端压缩单元格内边距，给内容留出更多宽度，减少出现横向滚动的情况 */
+@media (max-width: 768px) {
+  :deep(.article-table) {
+    font-size: 13px;
+  }
+
+  :deep(.article-th),
+  :deep(.article-td) {
+    padding: 8px 10px;
+    line-height: 1.6;
+  }
 }
 
 :deep(.article-th) {

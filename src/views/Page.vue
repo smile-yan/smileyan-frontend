@@ -100,6 +100,50 @@ onUnmounted(() => {
   border-radius: 4px;
 }
 
+/* 表格：display: block + overflow-x 让宽表格在容器内横向滚动，
+   不会把整页撑宽（与文章页 Post.vue 的写法一致） */
+.page-content :deep(.article-table) {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 16px 0;
+  font-size: 14px;
+  display: block;
+  overflow-x: auto;
+  border-radius: 6px;
+  box-shadow: 0 0 0 1px #e5e9f2;
+}
+
+.page-content :deep(.article-thead),
+.page-content :deep(.article-th) {
+  background: #e8eef5 !important;
+}
+
+.page-content :deep(.article-th),
+.page-content :deep(.article-td) {
+  padding: 16px 20px;
+  border: 1px solid #e5e9f2;
+  text-align: left;
+  line-height: 1.8;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.page-content :deep(.article-tr:nth-child(even)) {
+  background: #fafbfc;
+}
+
+@media (max-width: 768px) {
+  .page-content :deep(.article-table) {
+    font-size: 13px;
+  }
+
+  .page-content :deep(.article-th),
+  .page-content :deep(.article-td) {
+    padding: 8px 10px;
+    line-height: 1.6;
+  }
+}
+
 .loading {
   padding: 20px;
 }
